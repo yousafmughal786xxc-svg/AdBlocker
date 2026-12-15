@@ -1,0 +1,356 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.bilalaslamtv.adblocker"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.bilalaslamtv.adblocker"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_FILE
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <application
+                  android:label="Ad Blocker"
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".AdBlockVpnService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_VPN_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p "$(dirname 'app/src/main/java/com/bilalaslamtv/adblocker/AdBlockVpnService.kt')"
+          cat > 'app/src/main/java/com/bilalaslamtv/adblocker/AdBlockVpnService.kt' <<'EOF_FILE'
+          package com.bilalaslamtv.adblocker
+
+          import android.content.Intent
+          import android.net.VpnService
+          import android.os.ParcelFileDescriptor
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.InetAddress
+          import java.util.concurrent.Executors
+
+          class AdBlockVpnService : VpnService() {
+
+              companion object {
+                  const val ACTION_STOP = "stop"
+                  const val FAKE_DNS = "10.0.0.1"
+                  const val REAL_DNS = "8.8.8.8"
+                  @Volatile var running = false
+              }
+
+              private var tun: ParcelFileDescriptor? = null
+              private var worker: Thread? = null
+              private val pool = Executors.newCachedThreadPool()
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) { stopVpn(); return START_NOT_STICKY }
+                  startVpn()
+                  return START_STICKY
+              }
+
+              private fun startVpn() {
+                  if (running) return
+                  val apps = getSharedPreferences("prefs", MODE_PRIVATE).getStringSet("apps", emptySet())!!
+                  if (apps.isEmpty()) { stopSelf(); return }
+                  val b = Builder()
+                      .setSession("Ad Blocker")
+                      .addAddress("10.0.0.2", 32)
+                      .addDnsServer(FAKE_DNS)
+                      .addRoute(FAKE_DNS, 32)
+                  for (pkg in apps) try { b.addAllowedApplication(pkg) } catch (_: Exception) {}
+                  tun = b.establish() ?: return
+                  running = true
+                  worker = Thread { loop() }.also { it.start() }
+              }
+
+              private fun stopVpn() {
+                  running = false
+                  try { tun?.close() } catch (_: Exception) {}
+                  tun = null
+                  stopSelf()
+              }
+
+              override fun onDestroy() { stopVpn(); super.onDestroy() }
+
+              private fun loop() {
+                  val fd = tun?.fileDescriptor ?: return
+                  val input = FileInputStream(fd)
+                  val output = FileOutputStream(fd)
+                  val buf = ByteArray(32767)
+                  try {
+                      while (running) {
+                          val n = input.read(buf)
+                          if (n <= 0) continue
+                          handle(buf.copyOf(n), output)
+                      }
+                  } catch (_: Exception) {
+                  } finally { running = false }
+              }
+
+              private fun u8(b: Byte) = b.toInt() and 0xFF
+
+              private fun handle(p: ByteArray, out: FileOutputStream) {
+                  if (p.size < 28 || (u8(p[0]) shr 4) != 4) return
+                  val ihl = (u8(p[0]) and 0x0F) * 4
+                  if (u8(p[9]) != 17 || p.size < ihl + 8) return
+                  val dstPort = (u8(p[ihl + 2]) shl 8) or u8(p[ihl + 3])
+                  if (dstPort != 53) return
+                  val srcPort = (u8(p[ihl]) shl 8) or u8(p[ihl + 1])
+                  val srcIp = p.copyOfRange(12, 16)
+                  val dstIp = p.copyOfRange(16, 20)
+                  val dns = p.copyOfRange(ihl + 8, p.size)
+
+                  // DNS sawal se domain nikaalo
+                  var i = 12
+                  val name = StringBuilder()
+                  while (i < dns.size && dns[i].toInt() != 0) {
+                      val len = u8(dns[i]); i++
+                      if (i + len > dns.size) return
+                      if (name.isNotEmpty()) name.append('.')
+                      name.append(String(dns, i, len, Charsets.US_ASCII))
+                      i += len
+                  }
+                  val qEnd = i + 5
+                  if (qEnd > dns.size) return
+                  val qType = (u8(dns[i + 1]) shl 8) or u8(dns[i + 2])
+
+                  if (Blocklist.isBlocked(name.toString())) {
+                      send(out, dstIp, srcIp, dstPort, srcPort, blockedReply(dns, qEnd, qType == 1))
+                  } else {
+                      pool.execute {
+                          try {
+                              DatagramSocket().use { s ->
+                                  protect(s)
+                                  s.soTimeout = 4000
+                                  s.send(DatagramPacket(dns, dns.size, InetAddress.getByName(REAL_DNS), 53))
+                                  val r = ByteArray(4096)
+                                  val pk = DatagramPacket(r, r.size)
+                                  s.receive(pk)
+                                  send(out, dstIp, srcIp, dstPort, srcPort, r.copyOf(pk.length))
+                              }
+                          } catch (_: Exception) {}
+                      }
+                  }
+              }
+
+              private fun blockedReply(q: ByteArray, qEnd: Int, isA: Boolean): ByteArray {
+                  val r = ByteArray(qEnd + if (isA) 16 else 0)
+                  System.arraycopy(q, 0, r, 0, qEnd)
+                  r[2] = 0x81.toByte(); r[3] = 0x80.toByte()
+                  r[6] = 0; r[7] = if (isA) 1 else 0
+                  r[8] = 0; r[9] = 0; r[10] = 0; r[11] = 0
+                  if (isA) {
+                      val a = byteArrayOf(0xC0.toByte(), 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 0, 0, 0, 0)
+                      System.arraycopy(a, 0, r, qEnd, 16)
+                  }
+                  return r
+              }
+
+              @Synchronized
+              private fun send(out: FileOutputStream, src: ByteArray, dst: ByteArray, sp: Int, dp: Int, payload: ByteArray) {
+                  val total = 28 + payload.size
+                  val pk = ByteArray(total)
+                  pk[0] = 0x45; pk[2] = (total shr 8).toByte(); pk[3] = total.toByte()
+                  pk[8] = 64; pk[9] = 17
+                  System.arraycopy(src, 0, pk, 12, 4)
+                  System.arraycopy(dst, 0, pk, 16, 4)
+                  var sum = 0
+                  for (k in 0 until 20 step 2) sum += (u8(pk[k]) shl 8) or u8(pk[k + 1])
+                  while (sum shr 16 != 0) sum = (sum and 0xFFFF) + (sum shr 16)
+                  val cs = sum.inv() and 0xFFFF
+                  pk[10] = (cs shr 8).toByte(); pk[11] = cs.toByte()
+                  pk[20] = (sp shr 8).toByte(); pk[21] = sp.toByte()
+                  pk[22] = (dp shr 8).toByte(); pk[23] = dp.toByte()
+                  val ul = 8 + payload.size
+                  pk[24] = (ul shr 8).toByte(); pk[25] = ul.toByte()
+                  System.arraycopy(payload, 0, pk, 28, payload.size)
+                  try { out.write(pk) } catch (_: Exception) {}
+              }
+          }
+          EOF_FILE
+          mkdir -p "$(dirname 'app/src/main/java/com/bilalaslamtv/adblocker/Blocklist.kt')"
+          cat > 'app/src/main/java/com/bilalaslamtv/adblocker/Blocklist.kt' <<'EOF_FILE'
+          package com.bilalaslamtv.adblocker
+
+          object Blocklist {
+              private val domains = hashSetOf(
+                  "doubleclick.net", "googleadservices.com", "googlesyndication.com", "google-analytics.com",
+                  "googletagmanager.com", "googletagservices.com", "adservice.google.com", "pagead2.googlesyndication.com",
+                  "admob.com", "adcolony.com", "unityads.unity3d.com", "unity3d.com.ads", "applovin.com", "applvn.com",
+                  "ironsrc.com", "supersonicads.com", "vungle.com", "chartboost.com", "inmobi.com", "mopub.com",
+                  "startapp.com", "tapjoy.com", "fyber.com", "adjust.com", "appsflyer.com", "branch.io",
+                  "facebook-ads.com", "an.facebook.com", "pubmatic.com", "rubiconproject.com", "openx.net",
+                  "criteo.com", "criteo.net", "taboola.com", "outbrain.com", "adnxs.com", "advertising.com",
+                  "smaato.net", "mintegral.com", "pangleglobal.com", "bytedance-ads.com", "ads.tiktok.com",
+                  "moatads.com", "scorecardresearch.com", "amazon-adsystem.com", "adsrvr.org", "casalemedia.com",
+                  "yandexadexchange.net", "mc.yandex.ru", "ads.yahoo.com", "adtech.com", "adform.net",
+                  "bidswitch.net", "contextweb.com", "smartadserver.com", "lijit.com", "sharethrough.com",
+                  "yieldmo.com", "teads.tv", "ogury.com", "verve.com", "ads.mopub.com", "ad.doubleclick.net",
+                  "flurry.com", "crashlytics.com.ads", "data.flurry.com", "ads.api.vungle.com", "ads.inmobi.com"
+              )
+
+              fun isBlocked(host: String): Boolean {
+                  var h = host.lowercase().trimEnd('.')
+                  while (true) {
+                      if (domains.contains(h)) return true
+                      val i = h.indexOf('.')
+                      if (i < 0) return false
+                      h = h.substring(i + 1)
+                  }
+              }
+          }
+          EOF_FILE
+          mkdir -p "$(dirname 'app/src/main/java/com/bilalaslamtv/adblocker/MainActivity.kt')"
+          cat > 'app/src/main/java/com/bilalaslamtv/adblocker/MainActivity.kt' <<'EOF_FILE'
+          package com.bilalaslamtv.adblocker
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.SharedPreferences
+          import android.net.VpnService
+          import android.os.Bundle
+          import android.widget.*
+
+          class MainActivity : Activity() {
+
+              private lateinit var prefs: SharedPreferences
+              private lateinit var btn: Button
+              private lateinit var status: TextView
+              private var apps: List<Pair<String, String>> = emptyList()
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  prefs = getSharedPreferences("prefs", MODE_PRIVATE)
+                  val pm = packageManager
+                  apps = pm.getInstalledApplications(0)
+                      .filter { pm.getLaunchIntentForPackage(it.packageName) != null && it.packageName != packageName }
+                      .map { it.packageName to pm.getApplicationLabel(it).toString() }
+                      .sortedBy { it.second.lowercase() }
+
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
+                  root.addView(TextView(this).apply { text = "Ad Blocker"; textSize = 24f })
+                  status = TextView(this).apply { textSize = 14f }
+                  root.addView(status)
+                  btn = Button(this)
+                  btn.setOnClickListener { toggle() }
+                  root.addView(btn)
+                  root.addView(TextView(this).apply { text = "Jin apps ke ads band karne hain unhe tick karein:"; setPadding(0, pad / 2, 0, pad / 2) })
+
+                  val list = ListView(this)
+                  list.choiceMode = ListView.CHOICE_MODE_MULTIPLE
+                  list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_multiple_choice, apps.map { it.second })
+                  val saved = prefs.getStringSet("apps", emptySet())!!
+                  apps.forEachIndexed { i, a -> list.setItemChecked(i, saved.contains(a.first)) }
+                  list.setOnItemClickListener { _, _, pos, _ ->
+                      val set = HashSet(prefs.getStringSet("apps", emptySet())!!)
+                      if (list.isItemChecked(pos)) set.add(apps[pos].first) else set.remove(apps[pos].first)
+                      prefs.edit().putStringSet("apps", set).apply()
+                      if (AdBlockVpnService.running) Toast.makeText(this, "Changes ke liye Stop karke dobara Start karein", Toast.LENGTH_SHORT).show()
+                  }
+                  root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+                  setContentView(root)
+              }
+
+              override fun onResume() { super.onResume(); refresh() }
+
+              private fun refresh() {
+                  val on = AdBlockVpnService.running
+                  btn.text = if (on) "STOP Ad Blocker" else "START Ad Blocker"
+                  status.text = if (on) "Status: ON (selected apps ke ads block ho rahe hain)" else "Status: OFF"
+              }
+
+              private fun toggle() {
+                  if (AdBlockVpnService.running) {
+                      startService(Intent(this, AdBlockVpnService::class.java).setAction(AdBlockVpnService.ACTION_STOP))
+                      btn.postDelayed({ refresh() }, 400)
+                      return
+                  }
+                  if (prefs.getStringSet("apps", emptySet())!!.isEmpty()) {
+                      Toast.makeText(this, "Pehle kam az kam ek app select karein", Toast.LENGTH_SHORT).show(); return
+                  }
+                  val i = VpnService.prepare(this)
+                  if (i != null) startActivityForResult(i, 1) else startVpn()
+              }
+
+              private fun startVpn() {
+                  startService(Intent(this, AdBlockVpnService::class.java))
+                  btn.postDelayed({ refresh() }, 600)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 1 && resultCode == RESULT_OK) startVpn()
+              }
+          }
+          EOF_FILE
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.0" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'EOF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "AdBlocker"
+          include(":app")
+          EOF_FILE
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept Android licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AdBlocker-apk
+          path: app/build/outputs/apk/debug/*.apk
